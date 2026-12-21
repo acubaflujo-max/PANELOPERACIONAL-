@@ -51,6 +51,11 @@ La URL y la apikey se guardan en `%LOCALAPPDATA%\FlujoBot\evolution.json` (fuera
 - Todas las peticiones PostgREST de este puente llevan `Accept-Profile: mandaya` y `Content-Profile: mandaya`.
 - Al fijar la tasa vigente, el panel intenta publicarla también en MANDA YA. Si esa publicación falla, el ERP igual guarda la tasa.
 - En la lista de remesas solo se muestran los últimos 4 dígitos de la tarjeta (`···· 1234`). El PAN cifrado no sale del servidor.
+- Al aceptar una remesa (`en_proceso_transferencia`) el panel envía el formulario operacional al grupo de WhatsApp de MANDA YA
+  y, si hay WhatsApp del remitente, el comprobante de confirmación. Al marcar `entregada` envía el comprobante de entrega.
+  El grupo se elige en la pestaña **MANDA YA** (se guarda en `FLUJOBOT_DATA/mandaya-whatsapp.json`) o con
+  `MANDAYA_WHATSAPP_GRUPO_OPERACIONAL`. Si WhatsApp falla, el estado en Supabase igual queda actualizado.
+  En los mensajes de WhatsApp la tarjeta va siempre como `••••` + últimos 4 dígitos.
 
 ## Envío automático de la tasa (n8n)
 - Al guardar una tasa en «Tasas publicadas» (la más reciente del libro), el panel se la manda al flujo de n8n

@@ -17,6 +17,7 @@ const CAMPOS_SOLICITUD = [
   'beneficiario_telefono', 'beneficiario_ult4', 'pix', 'mensaje_socio', 'creado_en', 'actualizado_en',
 ];
 const SELECT_SOLICITUD = CAMPOS_SOLICITUD.join(',');
+const SELECT_SOLICITUD_CON_REMITENTE = `${SELECT_SOLICITUD},remitente_telefono`;
 const SENSIBLES = new Set(['tarjeta_cifrada', 'token_cliente_hash']);
 
 function leerConf() {
@@ -91,6 +92,14 @@ function deTasa(fila) {
   };
 }
 
+function extraerRemitenteTelefono(fila) {
+  const directo = txt(fila?.remitente_telefono).trim();
+  if (directo) return directo;
+  const mensaje = txt(fila?.mensaje_socio);
+  const m = /whatsapp_remitente:\s*([+\d][\d\s().-]{6,24})/i.exec(mensaje);
+  return m ? m[1].trim() : '';
+}
+
 function deSolicitud(fila) {
   const item = {
     codigo: txt(fila.codigo),
@@ -107,11 +116,26 @@ function deSolicitud(fila) {
     beneficiarioUlt4: txt(fila.beneficiario_ult4),
     pix: txt(fila.pix),
     mensajeSocio: txt(fila.mensaje_socio),
+    remitenteTelefono: extraerRemitenteTelefono(fila),
     creadoEn: txt(fila.creado_en),
     actualizadoEn: txt(fila.actualizado_en),
   };
   for (const k of SENSIBLES) delete item[k];
   return item;
+}
+
+function columnaRemitenteAusente(error) {
+  const m = String(error?.message || '');
+  return /remitente_telefono/i.test(m) || error?.status === 400 && /column|schema cache|PGRST204/i.test(m);
+}
+
+async function consultarSolicitudes(construirRuta) {
+  try {
+    return await llamar('GET', construirRuta(SELECT_SOLICITUD_CON_REMITENTE));
+  } catch (e) {
+    if (!columnaRemitenteAusente(e)) throw e;
+    return llamar('GET', construirRuta(SELECT_SOLICITUD));
+  }
 }
 
 function numeroPositivo(v, nombre) {
@@ -151,7 +175,7 @@ async function leerTasaMandaya() {
 
 async function listarSolicitudesMandaya() {
   if (!configurado()) return [];
-  const filas = await llamar('GET', `solicitudes_web?select=${SELECT_SOLICITUD}&order=creado_en.desc&limit=100`);
+  const filas = await consultarSolicitudes((select) => `solicitudes_web?select=${select}&order=creado_en.desc&limit=100`);
   return (Array.isArray(filas) ? filas : []).map(deSolicitud);
 }
 
@@ -173,10 +197,15 @@ function transicionPermitida(actual, nuevoEstado) {
 }
 
 async function leerSolicitud(codigo) {
-  const filas = await llamar('GET', `solicitudes_web?codigo=eq.${encodeURIComponent(codigo)}&select=${SELECT_SOLICITUD}&limit=1`);
+  const filas = await consultarSolicitudes((select) => `solicitudes_web?codigo=eq.${encodeURIComponent(codigo)}&select=${select}&limit=1`);
   const fila = Array.isArray(filas) ? filas[0] : null;
   if (!fila) throw new Error(`No existe la remesa ${codigo}`);
   return deSolicitud(fila);
+}
+
+async function leerSolicitudMandaya(codigo) {
+  exigirConfig();
+  return leerSolicitud(codigoValido(codigo));
 }
 
 async function actualizarEstadoSolicitudMandaya(codigo, nuevoEstado) {
@@ -185,10 +214,19 @@ async function actualizarEstadoSolicitudMandaya(codigo, nuevoEstado) {
   const actual = await leerSolicitud(id);
   transicionPermitida(actual, nuevoEstado);
   const ahora = new Date().toISOString();
-  const actualizado = await llamar('PATCH', `solicitudes_web?codigo=eq.${encodeURIComponent(id)}&select=${SELECT_SOLICITUD}`, {
-    cuerpo: { estado: nuevoEstado, actualizado_en: ahora },
-    prefer: 'return=representation',
-  });
+  let actualizado;
+  try {
+    actualizado = await llamar('PATCH', `solicitudes_web?codigo=eq.${encodeURIComponent(id)}&select=${SELECT_SOLICITUD_CON_REMITENTE}`, {
+      cuerpo: { estado: nuevoEstado, actualizado_en: ahora },
+      prefer: 'return=representation',
+    });
+  } catch (e) {
+    if (!columnaRemitenteAusente(e)) throw e;
+    actualizado = await llamar('PATCH', `solicitudes_web?codigo=eq.${encodeURIComponent(id)}&select=${SELECT_SOLICITUD}`, {
+      cuerpo: { estado: nuevoEstado, actualizado_en: ahora },
+      prefer: 'return=representation',
+    });
+  }
   const fila = Array.isArray(actualizado) ? actualizado[0] : actualizado;
   if (fila) return deSolicitud(fila);
   return { ...actual, estado: nuevoEstado, actualizadoEn: ahora };
@@ -199,7 +237,8 @@ function estado() {
 }
 
 module.exports = {
-  ESTADOS, TRANSICIONES, CAMPOS_SOLICITUD, SELECT_SOLICITUD,
+  ESTADOS, TRANSICIONES, CAMPOS_SOLICITUD, SELECT_SOLICITUD, SELECT_SOLICITUD_CON_REMITENTE,
   configurado, estado, publicarTasaMandaya, leerTasaMandaya,
-  listarSolicitudesMandaya, actualizarEstadoSolicitudMandaya, deSolicitud,
+  listarSolicitudesMandaya, actualizarEstadoSolicitudMandaya, leerSolicitudMandaya,
+  deSolicitud, extraerRemitenteTelefono,
 };

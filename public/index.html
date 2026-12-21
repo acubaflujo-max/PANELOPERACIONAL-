@@ -591,6 +591,21 @@
         </section>
         <section>
           <div class="cab">
+            <div><h2>Grupo operacional de WhatsApp</h2><p>Al aceptar una remesa se envía el formulario a este grupo. El comprobante va al WhatsApp del remitente.</p></div>
+          </div>
+          <div class="fila">
+            <div>
+              <label for="destinoMandaya">Grupo operacional MANDA YA</label>
+              <div class="linea-input">
+                <select id="destinoMandaya"><option value="">— elige el grupo —</option></select>
+                <button class="sec" id="btnDestinosMandaya" type="button">Actualizar</button>
+              </div>
+            </div>
+          </div>
+          <p class="nota" id="notaMandayaWa">El grupo se guarda en la configuración local del panel. También puedes definirlo con MANDAYA_WHATSAPP_GRUPO_OPERACIONAL.</p>
+        </section>
+        <section>
+          <div class="cab">
             <div><h2>Remesas web</h2><p>Solicitudes de la app. La tarjeta se muestra solo con los últimos 4 dígitos.</p></div>
           </div>
           <div class="filtros">
@@ -832,6 +847,7 @@ async function cargarDestinos() {
     if (window.destinoGuardado) $('destino').value = window.destinoGuardado;
     pintarDestino();
     pintarDestinosOps(lista);
+    pintarDestinosMandaya(lista);
   } catch (e) { aviso(e.message, false); }
 }
 
@@ -1713,7 +1729,7 @@ const ESTADOS_MANDAYA = {
   entregada: 'Entregada', cancelada: 'Cancelada',
 };
 const ABIERTAS_MANDAYA = new Set(['nueva', 'pix_recibido', 'en_proceso_transferencia']);
-let mandayaEstado = { configurado: false, tasa: null, solicitudes: [] };
+let mandayaEstado = { configurado: false, tasa: null, solicitudes: [], whatsapp: { grupoOperacional: '', desdeEntorno: false } };
 
 function tagMandaya(estado) {
   const clase = { entregada: 'ok', nueva: 'av', pix_recibido: 'av', en_proceso_transferencia: 'av', cancelada: 'err' }[estado] || '';
@@ -1721,17 +1737,73 @@ function tagMandaya(estado) {
 }
 
 function botonesMandaya(s) {
-  if (s.motivoCancelacion === 'pix_vencido' || s.estado === 'entregada' || s.estado === 'cancelada') return '';
   const b = [];
-  if (s.estado === 'nueva') {
-    b.push(`<button class="mini" data-mandaya="${esc(s.codigo)}" data-estado="pix_recibido">PIX recibido</button>`);
-    b.push(`<button class="sec mini" data-mandaya="${esc(s.codigo)}" data-estado="cancelada">Cancelar</button>`);
-  } else if (s.estado === 'pix_recibido') {
-    b.push(`<button class="mini" data-mandaya="${esc(s.codigo)}" data-estado="en_proceso_transferencia">Iniciar transferencia</button>`);
-  } else if (s.estado === 'en_proceso_transferencia') {
-    b.push(`<button class="mini" data-mandaya="${esc(s.codigo)}" data-estado="entregada">Marcar entregada</button>`);
+  if (!(s.motivoCancelacion === 'pix_vencido' || s.estado === 'entregada' || s.estado === 'cancelada')) {
+    if (s.estado === 'nueva') {
+      b.push(`<button class="mini" data-mandaya="${esc(s.codigo)}" data-estado="pix_recibido">PIX recibido</button>`);
+      b.push(`<button class="sec mini" data-mandaya="${esc(s.codigo)}" data-estado="cancelada">Cancelar</button>`);
+    } else if (s.estado === 'pix_recibido') {
+      b.push(`<button class="mini" data-mandaya="${esc(s.codigo)}" data-estado="en_proceso_transferencia">Iniciar transferencia</button>`);
+    } else if (s.estado === 'en_proceso_transferencia') {
+      b.push(`<button class="mini" data-mandaya="${esc(s.codigo)}" data-estado="entregada">Marcar entregada</button>`);
+    }
+  }
+  if (s.estado === 'en_proceso_transferencia' || s.estado === 'entregada') {
+    b.push(`<button class="sec mini" data-mandaya-wa="grupo" data-codigo="${esc(s.codigo)}">Reenviar al grupo</button>`);
+    if (s.remitenteTelefono) {
+      b.push(`<button class="sec mini" data-mandaya-wa="cliente" data-codigo="${esc(s.codigo)}">Enviar comprobante al cliente</button>`);
+    }
   }
   return b.join('');
+}
+
+function textoAvisoMandaya(estado, n) {
+  const grupo = n?.grupoOperacional || {};
+  const cliente = n?.cliente || {};
+  if (estado === 'en_proceso_transferencia') {
+    if (grupo.enviado && cliente.enviado) return 'Estado actualizado. Formulario enviado al grupo operacional y comprobante enviado al cliente.';
+    if (grupo.enviado) return 'Estado actualizado. Formulario enviado al grupo operacional.';
+    if (/no está conectado|no está configurado|WhatsApp no está/i.test(grupo.error || cliente.error || '')) {
+      return 'Estado actualizado, pero WhatsApp no está conectado.';
+    }
+    if (grupo.error) return `Estado actualizado, pero no se envió el formulario al grupo: ${grupo.error}`;
+    return 'Estado actualizado.';
+  }
+  if (estado === 'entregada') {
+    if (cliente.enviado) return 'Estado actualizado. Comprobante de entrega enviado al cliente.';
+    if (cliente.error && /no está conectado|no está configurado|WhatsApp no está/i.test(cliente.error)) {
+      return 'Estado actualizado, pero WhatsApp no está conectado.';
+    }
+    if (cliente.error) return `Estado actualizado, pero no se envió el comprobante al cliente: ${cliente.error}`;
+  }
+  return 'Estado actualizado.';
+}
+
+function pintarGrupoMandaya() {
+  const wa = mandayaEstado.whatsapp || {};
+  const sel = $('destinoMandaya');
+  if (!sel) return;
+  if (wa.grupoOperacional && ![...sel.options].some((o) => o.value === wa.grupoOperacional)) {
+    sel.insertAdjacentHTML('beforeend', `<option value="${esc(wa.grupoOperacional)}">${esc(wa.grupoOperacional)}</option>`);
+  }
+  if (wa.grupoOperacional) sel.value = wa.grupoOperacional;
+  sel.disabled = !!wa.desdeEntorno;
+  $('btnDestinosMandaya').disabled = !!wa.desdeEntorno;
+  $('notaMandayaWa').textContent = wa.desdeEntorno
+    ? 'Definido en el servidor con MANDAYA_WHATSAPP_GRUPO_OPERACIONAL: no se cambia desde el panel.'
+    : (wa.grupoOperacional
+      ? 'Grupo guardado en la configuración local del panel. Al aceptar una remesa se envía el formulario aquí.'
+      : 'Elige el grupo operacional. Si WhatsApp no está conectado, el estado de la remesa igual se actualiza.');
+}
+
+function pintarDestinosMandaya(lista) {
+  const sel = $('destinoMandaya');
+  if (!sel) return;
+  const guardado = sel.value || mandayaEstado.whatsapp?.grupoOperacional || '';
+  sel.innerHTML = '<option value="">— elige el grupo —</option>' +
+    lista.map((d) => `<option value="${esc(d.id)}">${esc(d.nombre)}</option>`).join('');
+  if (guardado) sel.value = guardado;
+  pintarGrupoMandaya();
 }
 
 function pintarMandaya() {
@@ -1771,6 +1843,7 @@ function pintarMandaya() {
     <div class="remesa-cab"><b>${esc(s.codigo)}</b>${tagMandaya(s.estado)}</div>
     <p><b>${esc(s.beneficiarioNombre)}</b> · R$ ${num(s.montoBrl, 2)} → ${num(s.montoCup, 0)} CUP</p>
     <p>Tarjeta ···· ${esc(s.beneficiarioUlt4)} · ${esc(s.beneficiarioTelefono)}</p>
+    ${s.remitenteTelefono ? `<p>WhatsApp del remitente: ${esc(s.remitenteTelefono)}</p>` : ''}
     <p class="dir">${esc(s.beneficiarioDireccion)}</p>
     ${s.motivoCancelacion ? `<p class="nota">Motivo: ${esc(s.motivoCancelacion)}</p>` : ''}
     ${s.revisionPendiente ? '<p class="nota">Revisión pendiente</p>' : ''}
@@ -1782,6 +1855,10 @@ async function cargarMandaya() {
   try {
     mandayaEstado = await api('/api/mandaya/estado');
     pintarMandaya();
+    pintarGrupoMandaya();
+    if (waEstado === 'listo') {
+      try { pintarDestinosMandaya(await api('/api/destinos')); } catch {}
+    }
     msgEn('msgMandaya', '', true);
   } catch (e) {
     $('mEstado').className = 'estado error';
@@ -1814,11 +1891,38 @@ document.addEventListener('click', async (ev) => {
   if (!confirm(pregunta)) return;
   b.disabled = true;
   try {
-    await api(`/api/mandaya/solicitudes/${encodeURIComponent(codigo)}/estado`, { estado });
-    toast(`Remesa ${codigo} actualizada`);
+    const r = await api(`/api/mandaya/solicitudes/${encodeURIComponent(codigo)}/estado`, { estado });
+    const aviso = textoAvisoMandaya(estado, r.notificaciones);
+    toast(aviso, !/pero/.test(aviso));
     await cargarMandaya();
   } catch (e) { alert(e.message); b.disabled = false; }
 });
+document.addEventListener('click', async (ev) => {
+  const b = ev.target.closest('[data-mandaya-wa]');
+  if (!b) return;
+  const codigo = b.dataset.codigo, accion = b.dataset.mandayaWa;
+  const pregunta = accion === 'grupo'
+    ? `¿Reenviar el formulario de la remesa ${codigo} al grupo operacional?`
+    : `¿Enviar el comprobante de la remesa ${codigo} al WhatsApp del cliente?`;
+  if (!confirm(pregunta)) return;
+  b.disabled = true;
+  try {
+    await api(`/api/mandaya/solicitudes/${encodeURIComponent(codigo)}/whatsapp/${accion}`, {});
+    toast(accion === 'grupo' ? 'Formulario reenviado al grupo operacional.' : 'Comprobante enviado al cliente.');
+  } catch (e) { alert(e.message); }
+  b.disabled = false;
+});
+$('destinoMandaya').addEventListener('change', async () => {
+  try {
+    const r = await api('/api/mandaya/whatsapp/grupo', { grupoOperacional: $('destinoMandaya').value });
+    mandayaEstado.whatsapp = r;
+    pintarGrupoMandaya();
+    toast('Grupo operacional de MANDA YA guardado');
+  } catch (e) { toast(e.message, false); }
+});
+$('btnDestinosMandaya').onclick = async () => {
+  try { pintarDestinosMandaya(await api('/api/destinos')); } catch (e) { toast(e.message, false); }
+};
 
 function pintarTodo() {
   llenarSelects();

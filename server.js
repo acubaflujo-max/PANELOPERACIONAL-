@@ -11,6 +11,7 @@ const erp = require('./src/erp');
 const { crearAlmacen } = require('./src/libro');
 const supabase = require('./src/supabase');
 const mandaya = require('./src/mandaya');
+const mandayaWa = require('./src/mandayaWhatsapp');
 
 
 const PORT = Number(process.env.PORT) || 3030;
@@ -373,17 +374,36 @@ const rutas = {
 
   // ---- MANDA YA: tasa publicada y remesas web (esquema mandaya, nunca public) ----
   'GET /api/mandaya/estado': async () => {
-    if (!mandaya.configurado()) return { configurado: false, tasa: null, solicitudes: [] };
+    const whatsapp = mandayaWa.estadoGrupo();
+    if (!mandaya.configurado()) return { configurado: false, tasa: null, solicitudes: [], whatsapp };
     const [tasa, solicitudes] = await Promise.all([mandaya.leerTasaMandaya(), mandaya.listarSolicitudesMandaya()]);
-    return { configurado: true, tasa, solicitudes };
+    return { configurado: true, tasa, solicitudes, whatsapp };
   },
 
   'POST /api/mandaya/tasa': async () => publicarTasaVigenteMandaya(),
+
+  'POST /api/mandaya/whatsapp/grupo': async (body) => mandayaWa.guardarGrupoOperacional(body.grupoOperacional),
 };
 
 function rutaMandayaEstado(pathname) {
   const m = /^\/api\/mandaya\/solicitudes\/([^/]+)\/estado$/.exec(pathname);
   return m ? decodeURIComponent(m[1]) : null;
+}
+
+function rutaMandayaWhatsapp(pathname) {
+  const m = /^\/api\/mandaya\/solicitudes\/([^/]+)\/whatsapp\/(grupo|cliente)$/.exec(pathname);
+  return m ? { codigo: decodeURIComponent(m[1]), accion: m[2] } : null;
+}
+
+async function notificarEstadoMandaya(solicitud, nuevoEstado) {
+  try {
+    return await mandayaWa.notificarCambioEstado(solicitud, nuevoEstado);
+  } catch (e) {
+    return {
+      grupoOperacional: { enviado: false, error: e.message },
+      cliente: { enviado: false, error: e.message },
+    };
+  }
 }
 
 const server = http.createServer(async (req, res) => {
@@ -442,12 +462,34 @@ const server = http.createServer(async (req, res) => {
     }
 
     const codigoMandaya = req.method === 'POST' ? rutaMandayaEstado(url.pathname) : null;
+    const avisoMandaya = req.method === 'POST' ? rutaMandayaWhatsapp(url.pathname) : null;
     const handler = codigoMandaya
       ? async (body) => {
         const solicitud = await mandaya.actualizarEstadoSolicitudMandaya(codigoMandaya, String(body.estado || ''));
-        return { ok: true, solicitud };
+        const notificaciones = await notificarEstadoMandaya(solicitud, solicitud.estado);
+        return { ok: true, solicitud, notificaciones };
       }
-      : rutas[`${req.method} ${url.pathname}`];
+      : avisoMandaya
+        ? async () => {
+          const solicitud = await mandaya.leerSolicitudMandaya(avisoMandaya.codigo);
+          if (avisoMandaya.accion === 'grupo') {
+            if (!['en_proceso_transferencia', 'entregada'].includes(solicitud.estado)) {
+              throw new Error('El formulario al grupo se reenvía cuando la remesa ya fue aceptada');
+            }
+            const grupoOperacional = await mandayaWa.enviarFormularioGrupo(solicitud);
+            if (!grupoOperacional.enviado) throw new Error(grupoOperacional.error || 'No se pudo enviar el formulario al grupo operacional');
+            return { ok: true, solicitud, notificaciones: { grupoOperacional, cliente: { enviado: false, error: null } } };
+          }
+          if (!solicitud.remitenteTelefono) throw new Error('Esta remesa no tiene WhatsApp del remitente');
+          const tipo = solicitud.estado === 'entregada' ? 'entregada' : 'en_proceso_transferencia';
+          if (!['en_proceso_transferencia', 'entregada'].includes(solicitud.estado)) {
+            throw new Error('El comprobante al cliente se envía cuando la remesa ya fue aceptada');
+          }
+          const cliente = await mandayaWa.enviarComprobanteCliente(solicitud, tipo);
+          if (!cliente.enviado) throw new Error(cliente.error || 'No se pudo enviar el comprobante al cliente');
+          return { ok: true, solicitud, notificaciones: { grupoOperacional: { enviado: false, error: null }, cliente } };
+        }
+        : rutas[`${req.method} ${url.pathname}`];
     if (!handler) return responder(res, 404, { error: 'No encontrado' });
 
     let body = {};
