@@ -40,7 +40,7 @@ function solicitud(extra = {}) {
   };
 }
 
-async function postgrestFalso({ fallarMandaya = false } = {}) {
+async function postgrestFalso({ fallarMandaya = false, sinColumnaRemitente = false } = {}) {
   const db = { tasas: [], solicitudes: [solicitud(), solicitud({ codigo: 'MND-1002', estado: 'pix_recibido', creado_en: '2026-12-21T11:00:00.000Z' })] };
   const peticiones = [];
   const srv = http.createServer((req, res) => {
@@ -73,19 +73,27 @@ async function postgrestFalso({ fallarMandaya = false } = {}) {
         return responder(200, orden.slice(0, Number(u.searchParams.get('limit') || 1)));
       }
       if (tabla === 'solicitudes_web' && req.method === 'GET') {
+        const selectTxt = u.searchParams.get('select') || '';
+        if (sinColumnaRemitente && selectTxt.includes('remitente_telefono')) {
+          return responder(400, { message: 'column solicitudes_web.remitente_telefono does not exist' });
+        }
         let filas = [...db.solicitudes].sort((a, b) => String(b.creado_en).localeCompare(String(a.creado_en)));
         const codigo = u.searchParams.get('codigo');
         if (codigo) filas = filas.filter((f) => f.codigo === codigo.replace(/^eq\./, ''));
-        const select = (u.searchParams.get('select') || '').split(',').filter(Boolean);
+        const select = selectTxt.split(',').filter(Boolean);
         const proyectar = (f) => Object.fromEntries((select.length ? select : CAMPOS_SEGUROS).map((k) => [k, f[k]]));
         return responder(200, filas.slice(0, Number(u.searchParams.get('limit') || 100)).map(proyectar));
       }
       if (tabla === 'solicitudes_web' && req.method === 'PATCH') {
+        const selectTxt = u.searchParams.get('select') || '';
+        if (sinColumnaRemitente && selectTxt.includes('remitente_telefono')) {
+          return responder(400, { message: 'column solicitudes_web.remitente_telefono does not exist' });
+        }
         const codigo = (u.searchParams.get('codigo') || '').replace(/^eq\./, '');
         const i = db.solicitudes.findIndex((f) => f.codigo === codigo);
         if (i < 0) return responder(404, { message: 'no existe' });
         db.solicitudes[i] = { ...db.solicitudes[i], ...json };
-        const select = (u.searchParams.get('select') || '').split(',').filter(Boolean);
+        const select = selectTxt.split(',').filter(Boolean);
         const fila = db.solicitudes[i];
         return responder(200, [Object.fromEntries((select.length ? select : CAMPOS_SEGUROS).map((k) => [k, fila[k]]))]);
       }
@@ -123,19 +131,27 @@ async function esperarPanel(base) {
 async function arrancarPanel(extraEnv = {}) {
   const port = await puertoLibre();
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'flujo-panel-'));
+  const env = {
+    ...process.env,
+    HOST: '127.0.0.1',
+    PORT: String(port),
+    FLUJOBOT_DATA: data,
+    PANEL_PASSWORD: extraEnv.PANEL_PASSWORD || '',
+    SUPABASE_URL: extraEnv.SUPABASE_URL || '',
+    SUPABASE_SECRET_KEY: extraEnv.SUPABASE_SECRET_KEY || '',
+    SUPABASE_SERVICE_ROLE_KEY: extraEnv.SUPABASE_SERVICE_ROLE_KEY || '',
+    N8N_TASA_URL: '',
+    N8N_TASA_TOKEN: '',
+    EVOLUTION_URL: extraEnv.EVOLUTION_URL || '',
+    EVOLUTION_APIKEY: extraEnv.EVOLUTION_APIKEY || '',
+    EVOLUTION_INSTANCE: extraEnv.EVOLUTION_INSTANCE || '',
+  };
+  delete env.MANDAYA_WHATSAPP_GRUPO_OPERACIONAL;
+  if (extraEnv.MANDAYA_WHATSAPP_GRUPO_OPERACIONAL !== undefined) {
+    env.MANDAYA_WHATSAPP_GRUPO_OPERACIONAL = extraEnv.MANDAYA_WHATSAPP_GRUPO_OPERACIONAL;
+  }
   const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: {
-      ...process.env,
-      HOST: '127.0.0.1',
-      PORT: String(port),
-      FLUJOBOT_DATA: data,
-      PANEL_PASSWORD: extraEnv.PANEL_PASSWORD || '',
-      SUPABASE_URL: extraEnv.SUPABASE_URL || '',
-      SUPABASE_SECRET_KEY: extraEnv.SUPABASE_SECRET_KEY || '',
-      SUPABASE_SERVICE_ROLE_KEY: extraEnv.SUPABASE_SERVICE_ROLE_KEY || '',
-      N8N_TASA_URL: '',
-      N8N_TASA_TOKEN: '',
-    },
+    env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const base = `http://127.0.0.1:${port}`;
@@ -305,4 +321,33 @@ test('el panel publica la tasa vigente y cambia el estado de una remesa', async 
     panel.stop();
     srv.close();
   }
+});
+
+test('deSolicitud expone remitenteTelefono desde la columna o desde mensaje_socio', () => {
+  const mandaya = require('../src/mandaya');
+  const conColumna = mandaya.deSolicitud(solicitud({ remitente_telefono: '554899998888' }));
+  assert.strictEqual(conColumna.remitenteTelefono, '554899998888');
+  const desdeMensaje = mandaya.deSolicitud(solicitud({
+    mensaje_socio: 'nota whatsapp_remitente:+55 48 99999-7777 extra',
+  }));
+  assert.strictEqual(desdeMensaje.remitenteTelefono, '+55 48 99999-7777');
+  const sinDato = mandaya.deSolicitud(solicitud());
+  assert.strictEqual(sinDato.remitenteTelefono, '');
+  assert.ok(!('tarjeta_cifrada' in conColumna));
+  assert.ok(!JSON.stringify(conColumna).includes('PAN-COMPLETO'));
+});
+
+test('si falta remitente_telefono en solicitudes_web, el listado no se rompe y lee el marcador', async () => {
+  const srv = await postgrestFalso({ sinColumnaRemitente: true });
+  srv.db.solicitudes[0].mensaje_socio = 'whatsapp_remitente:554811112222';
+  process.env.SUPABASE_URL = srv.url;
+  process.env.SUPABASE_SECRET_KEY = 'sb_secret_mandaya_prueba';
+  const mandaya = require('../src/mandaya');
+  const lista = await mandaya.listarSolicitudesMandaya();
+  const uno = lista.find((s) => s.codigo === 'MND-1001');
+  assert.strictEqual(uno.remitenteTelefono, '554811112222');
+  assert.ok(srv.peticiones.some((p) => p.method === 'GET' && p.url.includes('remitente_telefono')));
+  assert.ok(srv.peticiones.some((p) => p.method === 'GET' && p.url.includes('solicitudes_web') && !p.url.includes('remitente_telefono')));
+  assert.ok(srv.peticiones.every((p) => !/\/(lotes|envios|gastos|tasas|ajustes)(\?|$)/.test(p.url)));
+  srv.close();
 });
