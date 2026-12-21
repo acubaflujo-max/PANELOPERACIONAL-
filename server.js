@@ -10,6 +10,7 @@ const sesion = require('./src/sesion');
 const erp = require('./src/erp');
 const { crearAlmacen } = require('./src/libro');
 const supabase = require('./src/supabase');
+const mandaya = require('./src/mandaya');
 
 
 const PORT = Number(process.env.PORT) || 3030;
@@ -108,6 +109,47 @@ async function avisarTasaVigente(item) {
   const r = await n8n.publicarTasa({ ...item, tasaPequena: pequenaDe(item, tarifa) }, { tarifa, enlace });
   if (!r.ok) console.error('n8n no recibió la tasa vigente:', r.motivo);
   return r;
+}
+
+// Publica la tasa vigente en mandaya.tasas_publicadas. Nunca lanza: si MANDA YA falla,
+// el ERP y el aviso a n8n ya quedaron guardados.
+async function sincronizarTasaMandaya(item) {
+  try {
+    if (!mandaya.configurado()) return { ok: false, motivo: 'sin configurar' };
+    const { tarifa } = leerConfig();
+    const ultima = (await estadoErp()).tasas[0];
+    if (!ultima || ultima.id !== item.id) return { ok: false, motivo: 'no es la tasa más reciente' };
+    const tasa = await mandaya.publicarTasaMandaya({
+      tasaCup: ultima.tasaCup,
+      tasaPequena: pequenaDe(ultima, tarifa),
+      usdBrl: ultima.usdBrl,
+      cupUsd: ultima.cupUsd,
+      publicadaPor: 'panel_operacional',
+      umbralBrl: tarifa.umbralBrl,
+      montoMinimoBrl: tarifa.montoMinimoBrl,
+    });
+    return { ok: true, tasa };
+  } catch (e) {
+    console.error('MANDA YA no recibió la tasa vigente:', e.message);
+    return { ok: false, motivo: e.message };
+  }
+}
+
+async function publicarTasaVigenteMandaya() {
+  if (!mandaya.configurado()) throw new Error('MANDA YA no está configurado en este servidor');
+  const { tarifa } = leerConfig();
+  const ultima = (await estadoErp()).tasas[0];
+  if (!ultima) throw new Error('Todavía no hay ninguna tasa registrada');
+  const tasa = await mandaya.publicarTasaMandaya({
+    tasaCup: ultima.tasaCup,
+    tasaPequena: pequenaDe(ultima, tarifa),
+    usdBrl: ultima.usdBrl,
+    cupUsd: ultima.cupUsd,
+    publicadaPor: 'panel_operacional',
+    umbralBrl: tarifa.umbralBrl,
+    montoMinimoBrl: tarifa.montoMinimoBrl,
+  });
+  return { ok: true, tasa };
 }
 
 async function guardarConfig(c) {
@@ -287,7 +329,8 @@ const rutas = {
   'POST /api/erp/guardar': async (body) => {
     const item = await almacen.guardar(body.coleccion, body.item || {});
     const n8nTasa = body.coleccion === 'tasas' ? await avisarTasaVigente(item) : undefined;
-    return { item, n8nTasa, ...(await respuestaErp()) };
+    const mandayaTasaSync = body.coleccion === 'tasas' ? await sincronizarTasaMandaya(item) : undefined;
+    return { item, n8nTasa, mandayaTasaSync, ...(await respuestaErp()) };
   },
 
   'POST /api/erp/borrar': async (body) => {
@@ -327,7 +370,21 @@ const rutas = {
   },
 
   'POST /api/db/subir-local': async () => ({ subidos: await almacen.subirLocal(), ...supabase.estado() }),
+
+  // ---- MANDA YA: tasa publicada y remesas web (esquema mandaya, nunca public) ----
+  'GET /api/mandaya/estado': async () => {
+    if (!mandaya.configurado()) return { configurado: false, tasa: null, solicitudes: [] };
+    const [tasa, solicitudes] = await Promise.all([mandaya.leerTasaMandaya(), mandaya.listarSolicitudesMandaya()]);
+    return { configurado: true, tasa, solicitudes };
+  },
+
+  'POST /api/mandaya/tasa': async () => publicarTasaVigenteMandaya(),
 };
+
+function rutaMandayaEstado(pathname) {
+  const m = /^\/api\/mandaya\/solicitudes\/([^/]+)\/estado$/.exec(pathname);
+  return m ? decodeURIComponent(m[1]) : null;
+}
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -384,7 +441,13 @@ const server = http.createServer(async (req, res) => {
       return res.end(fs.readFileSync(INDEX));
     }
 
-    const handler = rutas[`${req.method} ${url.pathname}`];
+    const codigoMandaya = req.method === 'POST' ? rutaMandayaEstado(url.pathname) : null;
+    const handler = codigoMandaya
+      ? async (body) => {
+        const solicitud = await mandaya.actualizarEstadoSolicitudMandaya(codigoMandaya, String(body.estado || ''));
+        return { ok: true, solicitud };
+      }
+      : rutas[`${req.method} ${url.pathname}`];
     if (!handler) return responder(res, 404, { error: 'No encontrado' });
 
     let body = {};
@@ -406,7 +469,11 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-sincronizarAjustes(true);
-server.listen(PORT, HOST, () => {
-  console.log(`Panel de tasas escuchando en ${HOST}:${PORT}${PANEL_PASSWORD ? ' (con contraseña)' : ''}`);
-});
+if (require.main === module) {
+  sincronizarAjustes(true);
+  server.listen(PORT, HOST, () => {
+    console.log(`Panel de tasas escuchando en ${HOST}:${PORT}${PANEL_PASSWORD ? ' (con contraseña)' : ''}`);
+  });
+}
+
+module.exports = server;

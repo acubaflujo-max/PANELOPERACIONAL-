@@ -43,6 +43,15 @@ La URL y la apikey se guardan en `%LOCALAPPDATA%\FlujoBot\evolution.json` (fuera
   La primera vez que se conecta, sube los ajustes que ya había en el archivo.
 - «Subir datos del archivo local» copia `erp.json` a Supabase (actualiza por id, no borra nada).
 
+## MANDA YA (esquema `mandaya` en el mismo Supabase)
+- La pestaña **MANDA YA** publica la tasa vigente en `mandaya.tasas_publicadas` y opera las remesas web de
+  `mandaya.solicitudes_web`. No lee ni escribe las tablas `public` del ERP (`lotes`, `envios`, `gastos`, `tasas`, `ajustes`).
+- En el VPS: `SUPABASE_URL` y `SUPABASE_SECRET_KEY` (o `SUPABASE_SERVICE_ROLE_KEY`). Si faltan, esa pestaña queda
+  desconectada y el resto del panel, n8n y WhatsApp siguen igual.
+- Todas las peticiones PostgREST de este puente llevan `Accept-Profile: mandaya` y `Content-Profile: mandaya`.
+- Al fijar la tasa vigente, el panel intenta publicarla también en MANDA YA. Si esa publicación falla, el ERP igual guarda la tasa.
+- En la lista de remesas solo se muestran los últimos 4 dígitos de la tarjeta (`···· 1234`). El PAN cifrado no sale del servidor.
+
 ## Envío automático de la tasa (n8n)
 - Al guardar una tasa en «Tasas publicadas» (la más reciente del libro), el panel se la manda al flujo de n8n
   «Flujo Cuba · Tasa del día automática», que la publica en el grupo a las 7:00, 13:00 y 19:00 (hora de Brasil).

@@ -175,6 +175,13 @@
     max-width: min(92vw, 520px); padding: 12px 16px; border-radius: 10px; background: #111a33; color: #fff; font-size: 13.5px; box-shadow: 0 10px 30px rgba(0, 0, 0, .25); z-index: 50; }
   #toast.ver { opacity: 1; transform: translateX(-50%); }
   #toast.err { background: var(--err); }
+  .remesa { display: grid; gap: 8px; padding: 14px; border: 1px solid var(--borde); border-radius: 12px; background: var(--bg); }
+  .remesa + .remesa { margin-top: 10px; }
+  .remesa-cab { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; align-items: baseline; }
+  .remesa-cab b { font-size: 15px; }
+  .remesa p { margin: 0; font-size: 13.5px; }
+  .remesa .dir { color: var(--suave); white-space: normal; }
+  .remesa .acciones { margin-top: 4px; }
 </style>
 </head>
 <body>
@@ -190,6 +197,7 @@
   <symbol id="i-ajustes" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></symbol>
   <symbol id="i-salir" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></symbol>
   <symbol id="i-descarga" viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></symbol>
+  <symbol id="i-mandaya" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M3 10h18M8 14h3"/></symbol>
 </svg>
 
 <div class="app">
@@ -202,6 +210,7 @@
       <button data-ir="inicio"><svg class="ic"><use href="#i-inicio"/></svg>Inicio</button>
       <button data-ir="tasas"><svg class="ic"><use href="#i-tasa"/></svg>Tasa del día</button>
       <button data-ir="operaciones"><svg class="ic"><use href="#i-operacion"/></svg>Operaciones</button>
+      <button data-ir="mandaya"><svg class="ic"><use href="#i-mandaya"/></svg>MANDA YA</button>
       <button data-ir="envios"><svg class="ic"><use href="#i-envios"/></svg>Envíos</button>
       <button data-ir="lotes"><svg class="ic"><use href="#i-lotes"/></svg>Lotes USDT</button>
       <button data-ir="clientes"><svg class="ic"><use href="#i-clientes"/></svg>Clientes</button>
@@ -566,6 +575,34 @@
         </section>
       </div>
 
+      <!-- ================= MANDA YA ================= -->
+      <div data-tab="mandaya" class="pagina">
+        <section>
+          <div class="cab">
+            <div><h2>Tasa publicada en MANDA YA</h2><p>La app cliente lee esta tasa. No se mezcla con los envíos del ERP.</p></div>
+            <button class="sec mini" id="btnMandayaRefrescar" type="button">Actualizar</button>
+          </div>
+          <div id="mEstado" class="estado">Consultando…</div>
+          <div class="res" id="mTasaKpi" hidden style="margin-top:12px"></div>
+          <div class="acciones">
+            <button id="btnMandayaTasa" type="button">Sincronizar tasa actual a MANDA YA</button>
+            <span id="msgMandayaTasa"></span>
+          </div>
+        </section>
+        <section>
+          <div class="cab">
+            <div><h2>Remesas web</h2><p>Solicitudes de la app. La tarjeta se muestra solo con los últimos 4 dígitos.</p></div>
+          </div>
+          <div class="filtros">
+            <div><label for="mFiltro">Mostrar</label>
+              <select id="mFiltro"><option value="abiertas">Abiertas</option><option value="cerradas">Cerradas</option><option value="todas">Todas</option></select>
+            </div>
+          </div>
+          <div id="mLista" style="margin-top:12px"><div class="vacio">Cargando remesas…</div></div>
+          <p id="msgMandaya" class="nota"></p>
+        </section>
+      </div>
+
       <!-- ================= AJUSTES ================= -->
       <div data-tab="ajustes" class="pagina">
         <div class="grid2">
@@ -679,6 +716,7 @@ const PAGINAS = {
   inicio: 'Resumen del negocio y del envío automático',
   tasas: 'Calcula la tasa, fíjala y el bot la publica en cada turno',
   operaciones: 'Foto de la tarjeta → mensaje para el grupo de operaciones',
+  mandaya: 'Tasa y remesas web de la app cliente, aparte del ERP',
   envios: 'Cada remesa con su costo real y ganancia',
   lotes: 'Compras de USDT y su costo',
   clientes: 'Historial por cliente',
@@ -893,6 +931,11 @@ function textoBot(n) {
   if (n.motivo === 'sin configurar') return { ok: false, texto: 'El envío automático no está configurado en este servidor.' };
   return { ok: false, texto: `El bot no la recibió (${n.motivo}). Usa «Reenviar última tasa al bot».` };
 }
+function textoMandaya(n) {
+  if (!n || n.motivo === 'no es la tasa más reciente' || n.motivo === 'sin configurar') return { ok: true, texto: '' };
+  if (n.ok) return { ok: true, texto: 'MANDA YA ya tiene la tasa vigente.' };
+  return { ok: false, texto: `MANDA YA no recibió la tasa (${n.motivo}).` };
+}
 
 $('btnFijar').onclick = async () => {
   if (!ultimoCalculo) return;
@@ -901,8 +944,9 @@ $('btnFijar').onclick = async () => {
   try {
     const r = await guardarEn('tasas', { ...ultimoCalculo, fecha: hoyIso(), notas: 'Fijada en el panel' });
     const b = textoBot(r.n8nTasa);
-    aviso(`✅ Tasa ${fmt(ultimoCalculo.tasaCup, 1)} fijada. ${b.texto}`, b.ok);
-    toast(`Tasa ${fmt(ultimoCalculo.tasaCup, 1)} fijada. ${b.texto}`, b.ok);
+    const m = textoMandaya(r.mandayaTasaSync);
+    aviso(`✅ Tasa ${fmt(ultimoCalculo.tasaCup, 1)} fijada. ${b.texto} ${m.texto}`.trim(), b.ok && m.ok);
+    toast(`Tasa ${fmt(ultimoCalculo.tasaCup, 1)} fijada. ${b.texto} ${m.texto}`.trim(), b.ok && m.ok);
     cargarAutomatico();
   } catch (e) { aviso(e.message, false); }
   $('btnFijar').textContent = 'Fijar como tasa vigente';
@@ -932,8 +976,9 @@ async function publicar(conImagen) {
     try {
       const r = await guardarEn('tasas', { ...ultimoCalculo, fecha: hoyIso(), notas: 'Publicada por WhatsApp' });
       const b = textoBot(r.n8nTasa);
-      aviso(`✅ Publicada y fijada como vigente. ${b.texto}`, b.ok);
-      toast(`Publicada en WhatsApp. ${b.texto}`, b.ok);
+      const m = textoMandaya(r.mandayaTasaSync);
+      aviso(`✅ Publicada y fijada como vigente. ${b.texto} ${m.texto}`.trim(), b.ok && m.ok);
+      toast(`Publicada en WhatsApp. ${b.texto} ${m.texto}`.trim(), b.ok && m.ok);
       cargarAutomatico();
     } catch (e) { aviso(`Publicada, pero no se pudo registrar: ${e.message}`, false); }
   } catch (e) { aviso(e.message, false); }
@@ -1188,6 +1233,7 @@ function irA(tab) {
   if (location.hash !== '#' + tab) history.replaceState(null, '', '#' + tab);
   boton.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   window.scrollTo(0, 0);
+  if (tab === 'mandaya') cargarMandaya();
 }
 document.addEventListener('click', (ev) => { const b = ev.target.closest('[data-ir]'); if (b) irA(b.dataset.ir); });
 window.addEventListener('hashchange', () => irA(location.hash.slice(1)));
@@ -1298,7 +1344,11 @@ function pintarInicio() {
 // ---- HISTORIAL DE TASAS ----
 const formTasa = crud({ coleccion: 'tasas', form: 'fTasa', guardar: 'btnTasaGuardar', cancelar: 'btnTasaCancelar', msg: 'msgTasa',
   alLimpiar: () => { $('fTasa').elements.fecha.value = hoyIso(); $('fTasa').elements.turno.value = $('turno').value; },
-  alGuardar: (r) => { const b = textoBot(r.n8nTasa); if (b.texto) toast(b.texto, b.ok); cargarAutomatico(); } });
+  alGuardar: (r) => {
+    const b = textoBot(r.n8nTasa); if (b.texto) toast(b.texto, b.ok);
+    const m = textoMandaya(r.mandayaTasaSync); if (m.texto) toast(m.texto, m.ok);
+    cargarAutomatico();
+  } });
 $('btnTasaCalc').onclick = () => {
   if (!ultimoCalculo) return msgEn('msgTasa', 'Primero calcula la tasa arriba (paso 1)', false);
   llenarForm($('fTasa'), { ...ultimoCalculo, fecha: hoyIso(), notas: '' });
@@ -1657,6 +1707,118 @@ function llenarSelects() {
     s.value = v;
   }
 }
+
+const ESTADOS_MANDAYA = {
+  nueva: 'Nueva', pix_recibido: 'PIX recibido', en_proceso_transferencia: 'En transferencia',
+  entregada: 'Entregada', cancelada: 'Cancelada',
+};
+const ABIERTAS_MANDAYA = new Set(['nueva', 'pix_recibido', 'en_proceso_transferencia']);
+let mandayaEstado = { configurado: false, tasa: null, solicitudes: [] };
+
+function tagMandaya(estado) {
+  const clase = { entregada: 'ok', nueva: 'av', pix_recibido: 'av', en_proceso_transferencia: 'av', cancelada: 'err' }[estado] || '';
+  return `<span class="tag ${clase}">${esc(ESTADOS_MANDAYA[estado] || estado)}</span>`;
+}
+
+function botonesMandaya(s) {
+  if (s.motivoCancelacion === 'pix_vencido' || s.estado === 'entregada' || s.estado === 'cancelada') return '';
+  const b = [];
+  if (s.estado === 'nueva') {
+    b.push(`<button class="mini" data-mandaya="${esc(s.codigo)}" data-estado="pix_recibido">PIX recibido</button>`);
+    b.push(`<button class="sec mini" data-mandaya="${esc(s.codigo)}" data-estado="cancelada">Cancelar</button>`);
+  } else if (s.estado === 'pix_recibido') {
+    b.push(`<button class="mini" data-mandaya="${esc(s.codigo)}" data-estado="en_proceso_transferencia">Iniciar transferencia</button>`);
+  } else if (s.estado === 'en_proceso_transferencia') {
+    b.push(`<button class="mini" data-mandaya="${esc(s.codigo)}" data-estado="entregada">Marcar entregada</button>`);
+  }
+  return b.join('');
+}
+
+function pintarMandaya() {
+  const caja = $('mEstado');
+  if (!mandayaEstado.configurado) {
+    caja.className = 'estado';
+    caja.textContent = 'MANDA YA no está configurado en este servidor (faltan SUPABASE_URL y la clave de servicio). El resto del panel sigue igual.';
+    $('mTasaKpi').hidden = true;
+    $('btnMandayaTasa').disabled = true;
+    $('mLista').innerHTML = '<div class="vacio">Sin conexión con el esquema mandaya.</div>';
+    return;
+  }
+  $('btnMandayaTasa').disabled = false;
+  caja.className = 'estado listo';
+  caja.textContent = 'Conectado al esquema mandaya. Las tablas public del ERP no se tocan.';
+  const t = mandayaEstado.tasa;
+  if (t) {
+    $('mTasaKpi').hidden = false;
+    $('mTasaKpi').innerHTML = kpi(num(t.tasaCup, 1), 'Tasa CUP / BRL', 'destacado')
+      + kpi(num(t.tasaPequena, 1), 'Tasa pequeña')
+      + kpi(t.usdBrl == null ? '–' : num(t.usdBrl, 4), 'USD/BRL')
+      + kpi(t.publicadaEn ? new Date(t.publicadaEn).toLocaleString() : '–', 'Publicada');
+  } else {
+    $('mTasaKpi').hidden = true;
+  }
+  const filtro = $('mFiltro').value;
+  const lista = (mandayaEstado.solicitudes || []).filter((s) => {
+    if (filtro === 'abiertas') return ABIERTAS_MANDAYA.has(s.estado);
+    if (filtro === 'cerradas') return !ABIERTAS_MANDAYA.has(s.estado);
+    return true;
+  });
+  if (!lista.length) {
+    $('mLista').innerHTML = `<div class="vacio">${filtro === 'abiertas' ? 'No hay remesas web abiertas.' : 'No hay remesas en este filtro.'}</div>`;
+    return;
+  }
+  $('mLista').innerHTML = lista.map((s) => `<article class="remesa">
+    <div class="remesa-cab"><b>${esc(s.codigo)}</b>${tagMandaya(s.estado)}</div>
+    <p><b>${esc(s.beneficiarioNombre)}</b> · R$ ${num(s.montoBrl, 2)} → ${num(s.montoCup, 0)} CUP</p>
+    <p>Tarjeta ···· ${esc(s.beneficiarioUlt4)} · ${esc(s.beneficiarioTelefono)}</p>
+    <p class="dir">${esc(s.beneficiarioDireccion)}</p>
+    ${s.motivoCancelacion ? `<p class="nota">Motivo: ${esc(s.motivoCancelacion)}</p>` : ''}
+    ${s.revisionPendiente ? '<p class="nota">Revisión pendiente</p>' : ''}
+    <div class="acciones">${botonesMandaya(s)}</div>
+  </article>`).join('');
+}
+
+async function cargarMandaya() {
+  try {
+    mandayaEstado = await api('/api/mandaya/estado');
+    pintarMandaya();
+    msgEn('msgMandaya', '', true);
+  } catch (e) {
+    $('mEstado').className = 'estado error';
+    $('mEstado').textContent = e.message;
+    $('mLista').innerHTML = `<div class="vacio">${esc(e.message)}</div>`;
+  }
+}
+
+$('btnMandayaRefrescar').onclick = () => cargarMandaya();
+$('mFiltro').onchange = () => pintarMandaya();
+$('btnMandayaTasa').onclick = async () => {
+  $('btnMandayaTasa').disabled = true;
+  try {
+    const r = await api('/api/mandaya/tasa', {});
+    msgEn('msgMandayaTasa', `✅ Tasa ${num(r.tasa.tasaCup, 1)} publicada en MANDA YA`, true);
+    await cargarMandaya();
+  } catch (e) { msgEn('msgMandayaTasa', e.message, false); }
+  $('btnMandayaTasa').disabled = !mandayaEstado.configurado;
+};
+document.addEventListener('click', async (ev) => {
+  const b = ev.target.closest('[data-mandaya]');
+  if (!b) return;
+  const codigo = b.dataset.mandaya, estado = b.dataset.estado;
+  const pregunta = {
+    pix_recibido: `¿Marcar PIX recibido para la remesa ${codigo}?`,
+    en_proceso_transferencia: `¿Iniciar la transferencia de la remesa ${codigo}?`,
+    entregada: `¿Marcar como entregada la remesa ${codigo}?`,
+    cancelada: `¿Cancelar la remesa ${codigo}?`,
+  }[estado] || `¿Actualizar la remesa ${codigo}?`;
+  if (!confirm(pregunta)) return;
+  b.disabled = true;
+  try {
+    await api(`/api/mandaya/solicitudes/${encodeURIComponent(codigo)}/estado`, { estado });
+    toast(`Remesa ${codigo} actualizada`);
+    await cargarMandaya();
+  } catch (e) { alert(e.message); b.disabled = false; }
+});
 
 function pintarTodo() {
   llenarSelects();
