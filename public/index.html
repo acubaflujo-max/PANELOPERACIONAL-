@@ -1761,8 +1761,16 @@ function textoAvisoMandaya(estado, n) {
   const grupo = n?.grupoOperacional || {};
   const cliente = n?.cliente || {};
   if (estado === 'en_proceso_transferencia') {
-    if (grupo.enviado && cliente.enviado) return 'Estado actualizado. Formulario enviado al grupo operacional y comprobante enviado al cliente.';
-    if (grupo.enviado) return 'Estado actualizado. Formulario enviado al grupo operacional.';
+    if (grupo.enviado && cliente.enviado) {
+      return grupo.aviso
+        ? `Estado actualizado. Formulario enviado al grupo operacional y comprobante enviado al cliente. ${grupo.aviso}`
+        : 'Estado actualizado. Formulario enviado al grupo operacional y comprobante enviado al cliente.';
+    }
+    if (grupo.enviado) {
+      return grupo.aviso
+        ? `Estado actualizado. Formulario enviado al grupo operacional. ${grupo.aviso}`
+        : 'Estado actualizado. Formulario enviado al grupo operacional.';
+    }
     if (/no está conectado|no está configurado|WhatsApp no está/i.test(grupo.error || cliente.error || '')) {
       return 'Estado actualizado, pero WhatsApp no está conectado.';
     }
@@ -1907,8 +1915,14 @@ document.addEventListener('click', async (ev) => {
   if (!confirm(pregunta)) return;
   b.disabled = true;
   try {
-    await api(`/api/mandaya/solicitudes/${encodeURIComponent(codigo)}/whatsapp/${accion}`, {});
-    toast(accion === 'grupo' ? 'Formulario reenviado al grupo operacional.' : 'Comprobante enviado al cliente.');
+    const r = await api(`/api/mandaya/solicitudes/${encodeURIComponent(codigo)}/whatsapp/${accion}`, {});
+    if (accion === 'grupo') {
+      toast(r.notificaciones?.grupoOperacional?.aviso
+        ? `Formulario reenviado al grupo operacional. ${r.notificaciones.grupoOperacional.aviso}`
+        : 'Formulario reenviado al grupo operacional.');
+    } else {
+      toast('Comprobante enviado al cliente.');
+    }
   } catch (e) { alert(e.message); }
   b.disabled = false;
 });

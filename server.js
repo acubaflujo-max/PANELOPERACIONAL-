@@ -395,9 +395,24 @@ function rutaMandayaWhatsapp(pathname) {
   return m ? { codigo: decodeURIComponent(m[1]), accion: m[2] } : null;
 }
 
+async function datosTarjetaOperacion(codigo) {
+  try {
+    return await mandaya.leerSolicitudConTarjetaParaOperacion(codigo);
+  } catch {
+    return { solicitud: null, tarjetaCompleta: null, avisoTarjeta: 'No se pudo leer la tarjeta cifrada; se envió enmascarada.' };
+  }
+}
+
 async function notificarEstadoMandaya(solicitud, nuevoEstado) {
   try {
-    return await mandayaWa.notificarCambioEstado(solicitud, nuevoEstado);
+    let tarjetaCompleta = null;
+    let avisoTarjeta = null;
+    if (nuevoEstado === 'en_proceso_transferencia') {
+      const op = await datosTarjetaOperacion(solicitud.codigo);
+      tarjetaCompleta = op.tarjetaCompleta;
+      avisoTarjeta = op.avisoTarjeta;
+    }
+    return await mandayaWa.notificarCambioEstado(solicitud, nuevoEstado, { tarjetaCompleta, avisoTarjeta });
   } catch (e) {
     return {
       grupoOperacional: { enviado: false, error: e.message },
@@ -476,7 +491,11 @@ const server = http.createServer(async (req, res) => {
             if (!['en_proceso_transferencia', 'entregada'].includes(solicitud.estado)) {
               throw new Error('El formulario al grupo se reenvía cuando la remesa ya fue aceptada');
             }
-            const grupoOperacional = await mandayaWa.enviarFormularioGrupo(solicitud);
+            const op = await datosTarjetaOperacion(solicitud.codigo);
+            const grupoOperacional = await mandayaWa.enviarFormularioGrupo(solicitud, {
+              tarjetaCompleta: op.tarjetaCompleta,
+              avisoTarjeta: op.avisoTarjeta,
+            });
             if (!grupoOperacional.enviado) throw new Error(grupoOperacional.error || 'No se pudo enviar el formulario al grupo operacional');
             return { ok: true, solicitud, notificaciones: { grupoOperacional, cliente: { enviado: false, error: null } } };
           }

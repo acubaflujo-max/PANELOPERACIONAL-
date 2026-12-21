@@ -1,6 +1,8 @@
 // Avisos de WhatsApp para remesas MANDA YA: formulario al grupo operacional y
 // comprobante al remitente. Reutiliza Evolution API (src/whatsapp.js).
-// Nunca incluye el PAN completo, tarjeta_cifrada ni token_cliente_hash (DP-07).
+// El grupo operacional recibe el PAN completo cuando el servidor lo descifra.
+// El comprobante al cliente, las respuestas JSON del panel y los logs siguen
+// sin el PAN completo ni tarjeta_cifrada.
 
 const fs = require('fs');
 const path = require('path');
@@ -95,9 +97,16 @@ function textoSeguro(v) {
   return String(v || '').replace(/\s+/g, ' ').trim();
 }
 
-function formatearFormularioOperacional(solicitud) {
+function formatearPanCompleto(pan) {
+  const d = soloDigitos(pan);
+  if (d.length !== 16) return '';
+  return d.replace(/(\d{4})(?=\d)/g, '$1 ');
+}
+
+function formatearFormularioOperacional(solicitud, { tarjetaCompleta } = {}) {
   const s = solicitud || {};
   const ult4 = ult4Seguro(s.beneficiarioUlt4);
+  const pan = formatearPanCompleto(tarjetaCompleta);
   const lineas = [
     '📋 NUEVA REMESA MANDA YA',
     '',
@@ -108,7 +117,7 @@ function formatearFormularioOperacional(solicitud) {
     '',
     `Beneficiario: ${textoSeguro(s.beneficiarioNombre) || '–'}`,
     `Teléfono: ${textoSeguro(s.beneficiarioTelefono) || '–'}`,
-    `Tarjeta: •••• ${ult4 || '––––'}`,
+    pan ? `Tarjeta: ${pan}` : `Tarjeta: •••• ${ult4 || '––––'}`,
   ];
   const remitente = textoSeguro(s.remitenteTelefono);
   if (remitente) lineas.push(`WhatsApp del remitente: ${remitente}`);
@@ -148,9 +157,11 @@ async function intentarEnviar(enviar, destino, texto) {
   }
 }
 
-async function enviarFormularioGrupo(solicitud, { enviar = wa.enviar, grupoId = leerGrupoOperacional() } = {}) {
-  if (!grupoId) return { enviado: false, error: 'No hay grupo operacional de WhatsApp configurado' };
-  return intentarEnviar(enviar, grupoId, formatearFormularioOperacional(solicitud));
+async function enviarFormularioGrupo(solicitud, { enviar = wa.enviar, grupoId = leerGrupoOperacional(), tarjetaCompleta, avisoTarjeta } = {}) {
+  if (!grupoId) return { enviado: false, error: 'No hay grupo operacional de WhatsApp configurado', aviso: avisoTarjeta || null };
+  const resultado = await intentarEnviar(enviar, grupoId, formatearFormularioOperacional(solicitud, { tarjetaCompleta }));
+  if (avisoTarjeta) resultado.aviso = avisoTarjeta;
+  return resultado;
 }
 
 async function enviarComprobanteCliente(solicitud, tipo, { enviar = wa.enviar } = {}) {
@@ -179,6 +190,6 @@ async function notificarCambioEstado(solicitud, nuevoEstado, opciones = {}) {
 module.exports = {
   ENV_GRUPO, CONF_NOMBRE,
   leerGrupoOperacional, guardarGrupoOperacional, estadoGrupo, grupoValido,
-  normalizarTelefono, formatearFormularioOperacional, formatearComprobanteCliente,
+  normalizarTelefono, formatearPanCompleto, formatearFormularioOperacional, formatearComprobanteCliente,
   enviarFormularioGrupo, enviarComprobanteCliente, notificarCambioEstado,
 };

@@ -5,6 +5,8 @@
 // Si faltan SUPABASE_URL y la clave de servicio, la sincronización queda apagada
 // y el panel sigue funcionando.
 
+const { descifrarPanTarjeta } = require('./mandayaKms');
+
 const ESTADOS = ['nueva', 'pix_recibido', 'en_proceso_transferencia', 'entregada', 'cancelada'];
 const TRANSICIONES = {
   nueva: ['pix_recibido', 'cancelada'],
@@ -18,7 +20,8 @@ const CAMPOS_SOLICITUD = [
 ];
 const SELECT_SOLICITUD = CAMPOS_SOLICITUD.join(',');
 const SELECT_SOLICITUD_CON_REMITENTE = `${SELECT_SOLICITUD},remitente_telefono`;
-const SENSIBLES = new Set(['tarjeta_cifrada', 'token_cliente_hash']);
+const SELECT_OPERACION = `${SELECT_SOLICITUD_CON_REMITENTE},tarjeta_cifrada,clave_version`;
+const SENSIBLES = new Set(['tarjeta_cifrada', 'token_cliente_hash', 'clave_version']);
 
 function leerConf() {
   const url = String(process.env.SUPABASE_URL || '').replace(/\/+$/, '');
@@ -129,6 +132,11 @@ function columnaRemitenteAusente(error) {
   return /remitente_telefono/i.test(m) || error?.status === 400 && /column|schema cache|PGRST204/i.test(m);
 }
 
+function columnaTarjetaAusente(error) {
+  const m = String(error?.message || '');
+  return /tarjeta_cifrada|clave_version/i.test(m);
+}
+
 async function consultarSolicitudes(construirRuta) {
   try {
     return await llamar('GET', construirRuta(SELECT_SOLICITUD_CON_REMITENTE));
@@ -208,6 +216,42 @@ async function leerSolicitudMandaya(codigo) {
   return leerSolicitud(codigoValido(codigo));
 }
 
+async function leerFilaOperacion(codigo) {
+  const id = encodeURIComponent(codigo);
+  const intentos = [
+    SELECT_OPERACION,
+    `${SELECT_SOLICITUD},tarjeta_cifrada,clave_version`,
+    SELECT_SOLICITUD_CON_REMITENTE,
+    SELECT_SOLICITUD,
+  ];
+  let ultimo;
+  for (const select of intentos) {
+    try {
+      const filas = await llamar('GET', `solicitudes_web?codigo=eq.${id}&select=${select}&limit=1`);
+      return Array.isArray(filas) ? filas[0] : null;
+    } catch (e) {
+      ultimo = e;
+      if (!columnaRemitenteAusente(e) && !columnaTarjetaAusente(e)) throw e;
+    }
+  }
+  throw ultimo;
+}
+
+// Solo para el envío al grupo operacional. El objeto `solicitud` sigue sin PAN ni sobre cifrado.
+async function leerSolicitudConTarjetaParaOperacion(codigo) {
+  exigirConfig();
+  const id = codigoValido(codigo);
+  const fila = await leerFilaOperacion(id);
+  if (!fila) throw new Error(`No existe la remesa ${id}`);
+  const solicitud = deSolicitud(fila);
+  const desc = descifrarPanTarjeta(fila.tarjeta_cifrada, fila.clave_version);
+  return {
+    solicitud,
+    tarjetaCompleta: desc.ok ? desc.pan : null,
+    avisoTarjeta: desc.ok ? null : desc.aviso,
+  };
+}
+
 async function actualizarEstadoSolicitudMandaya(codigo, nuevoEstado) {
   exigirConfig();
   const id = codigoValido(codigo);
@@ -240,5 +284,5 @@ module.exports = {
   ESTADOS, TRANSICIONES, CAMPOS_SOLICITUD, SELECT_SOLICITUD, SELECT_SOLICITUD_CON_REMITENTE,
   configurado, estado, publicarTasaMandaya, leerTasaMandaya,
   listarSolicitudesMandaya, actualizarEstadoSolicitudMandaya, leerSolicitudMandaya,
-  deSolicitud, extraerRemitenteTelefono,
+  leerSolicitudConTarjetaParaOperacion, deSolicitud, extraerRemitenteTelefono,
 };

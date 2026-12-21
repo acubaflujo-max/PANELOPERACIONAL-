@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
+const crypto = require('node:crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -12,6 +13,36 @@ process.env.FLUJOBOT_DATA = DIR;
 delete process.env.MANDAYA_WHATSAPP_GRUPO_OPERACIONAL;
 
 const GRUPO = '120363012345678901@g.us';
+const PAN = '9205123456789012';
+const PAN_FMT = '9205 1234 5678 9012';
+
+function cifrarPanMandaya(pan, version = 1, semilla = process.env.MANDAYA_KMS_SEMILLA || 'mandaya-kms-stub-local') {
+  const kek = Buffer.from(crypto.hkdfSync(
+    'sha256',
+    Buffer.from(String(semilla), 'utf8'),
+    Buffer.from('mandaya-kms-stub', 'utf8'),
+    Buffer.from(`kek-v${version}`, 'utf8'),
+    32,
+  ));
+  const dek = crypto.randomBytes(32);
+  const ivPan = crypto.randomBytes(12);
+  const cPan = crypto.createCipheriv('aes-256-gcm', dek, ivPan);
+  const panCifrado = Buffer.concat([cPan.update(Buffer.from(pan, 'utf8')), cPan.final()]);
+  const tagPan = cPan.getAuthTag();
+  const ivDek = crypto.createHmac('sha256', kek).update(dek).digest().subarray(0, 12);
+  const cDek = crypto.createCipheriv('aes-256-gcm', kek, ivDek);
+  const dekCifrado = Buffer.concat([cDek.update(dek), cDek.final()]);
+  const tagDek = cDek.getAuthTag();
+  dek.fill(0);
+  return JSON.stringify({
+    v: 1,
+    pan_cifrado: panCifrado.toString('base64'),
+    dek_cifrada: Buffer.concat([ivDek, tagDek, dekCifrado]).toString('base64'),
+    iv: ivPan.toString('base64'),
+    auth_tag: tagPan.toString('base64'),
+    ult4: pan.slice(-4),
+  });
+}
 
 function solicitud(extra = {}) {
   return {
@@ -181,6 +212,7 @@ async function arrancarPanel(extraEnv = {}) {
     EVOLUTION_URL: extraEnv.EVOLUTION_URL || '',
     EVOLUTION_APIKEY: extraEnv.EVOLUTION_APIKEY || 'clave-evolution',
     EVOLUTION_INSTANCE: extraEnv.EVOLUTION_INSTANCE || 'flujo',
+    MANDAYA_KMS_SEMILLA: extraEnv.MANDAYA_KMS_SEMILLA || process.env.MANDAYA_KMS_SEMILLA || '',
   };
   delete env.MANDAYA_WHATSAPP_GRUPO_OPERACIONAL;
   if (extraEnv.MANDAYA_WHATSAPP_GRUPO_OPERACIONAL !== undefined) {
@@ -335,6 +367,124 @@ test('el panel acepta la remesa, envía WhatsApp y no revierte el estado si Evol
 
     assert.ok(db.peticiones.every((p) => p.headers['accept-profile'] === 'mandaya'));
     assert.ok(db.peticiones.every((p) => !/\/(lotes|envios|gastos|tasas|ajustes)(\?|$)/.test(p.url)));
+  } finally {
+    panel.stop();
+    evo.close();
+    db.close();
+  }
+});
+
+test('el formulario operacional lleva el PAN completo descifrado y el comprobante sigue enmascarado', async () => {
+  const wa = require('../src/mandayaWhatsapp');
+  const kms = require('../src/mandayaKms');
+  const sobre = cifrarPanMandaya(PAN);
+  const desc = kms.descifrarPanTarjeta(sobre, '1');
+  assert.strictEqual(desc.ok, true);
+  assert.strictEqual(desc.pan, PAN);
+
+  const formulario = wa.formatearFormularioOperacional(solicitud({ beneficiarioUlt4: '9012' }), { tarjetaCompleta: PAN });
+  assert.match(formulario, /Tarjeta: 9205 1234 5678 9012/);
+  assert.doesNotMatch(formulario, /tarjeta_cifrada|token_cliente_hash/);
+
+  const enviados = [];
+  const enviar = async (id, texto) => { enviados.push({ id, texto }); };
+  const grupo = await wa.enviarFormularioGrupo(solicitud({ beneficiarioUlt4: '9012' }), {
+    enviar, grupoId: GRUPO, tarjetaCompleta: PAN,
+  });
+  assert.strictEqual(grupo.enviado, true);
+  assert.strictEqual(enviados[0].id, GRUPO);
+  assert.match(enviados[0].texto, new RegExp(PAN_FMT));
+
+  const cliente = await wa.enviarComprobanteCliente(solicitud({ beneficiarioUlt4: '9012' }), 'en_proceso_transferencia', { enviar });
+  assert.strictEqual(cliente.enviado, true);
+  assert.match(enviados[1].texto, /•••• 9012/);
+  assert.doesNotMatch(enviados[1].texto, /9205 1234 5678 9012|9205123456789012/);
+});
+
+test('si falta o está corrupta tarjeta_cifrada, el formulario cae a ult4 sin fallar', async () => {
+  const wa = require('../src/mandayaWhatsapp');
+  const kms = require('../src/mandayaKms');
+  assert.strictEqual(kms.descifrarPanTarjeta(null, '1').ok, false);
+  assert.strictEqual(kms.descifrarPanTarjeta('{no-json', '1').ok, false);
+  assert.strictEqual(kms.descifrarPanTarjeta(JSON.stringify({ v: 1, pan_cifrado: 'xx' }), '1').ok, false);
+
+  const texto = wa.formatearFormularioOperacional(solicitud({ beneficiarioUlt4: '4242' }));
+  assert.match(texto, /Tarjeta: •••• 4242/);
+  assert.doesNotMatch(texto, /9205123456789012/);
+
+  const enviados = [];
+  const r = await wa.enviarFormularioGrupo(solicitud(), {
+    enviar: async (id, t) => { enviados.push({ id, texto: t }); },
+    grupoId: GRUPO,
+    avisoTarjeta: 'No se pudo descifrar la tarjeta; se envió enmascarada.',
+  });
+  assert.strictEqual(r.enviado, true);
+  assert.match(r.aviso, /enmascarada/);
+  assert.match(enviados[0].texto, /•••• 4242/);
+});
+
+test('al aceptar, el grupo recibe el PAN y el JSON del panel nunca lo filtra', async () => {
+  const sobre = cifrarPanMandaya(PAN);
+  const db = await postgrestFalso();
+  db.db.solicitudes[0].tarjeta_cifrada = sobre;
+  db.db.solicitudes[0].clave_version = '1';
+  db.db.solicitudes[0].beneficiario_ult4 = '9012';
+  db.db.solicitudes[1].tarjeta_cifrada = sobre;
+  db.db.solicitudes[1].clave_version = '1';
+  db.db.solicitudes[1].beneficiario_ult4 = '9012';
+  const evo = await evolutionFalso();
+  const panel = await arrancarPanel({
+    SUPABASE_URL: db.url,
+    SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_mandaya_prueba',
+    EVOLUTION_URL: evo.url,
+  });
+  try {
+    await postJson(`${panel.base}/api/mandaya/whatsapp/grupo`, { grupoOperacional: GRUPO });
+
+    const lista = await (await fetch(`${panel.base}/api/mandaya/estado`)).json();
+    const jsonLista = JSON.stringify(lista);
+    assert.doesNotMatch(jsonLista, /9205123456789012|9205 1234 5678 9012|tarjeta_cifrada|tarjetaCifrada/);
+    assert.ok(lista.solicitudes.every((s) => !('tarjeta_cifrada' in s) && !('tarjetaCifrada' in s)));
+
+    const aceptar = await postJson(`${panel.base}/api/mandaya/solicitudes/MND-1001/estado`, { estado: 'en_proceso_transferencia' });
+    assert.strictEqual(aceptar.r.status, 200, aceptar.j.error);
+    const jsonEstado = JSON.stringify(aceptar.j);
+    assert.doesNotMatch(jsonEstado, /9205123456789012|9205 1234 5678 9012|tarjeta_cifrada|tarjetaCifrada/);
+    assert.strictEqual(aceptar.j.notificaciones.grupoOperacional.enviado, true);
+    assert.strictEqual(evo.enviados[0].number, GRUPO);
+    assert.match(evo.enviados[0].text, /Tarjeta: 9205 1234 5678 9012/);
+    assert.match(evo.enviados[1].text, /•••• 9012/);
+    assert.doesNotMatch(evo.enviados[1].text, /9205123456789012|9205 1234 5678 9012/);
+
+    const reenvio = await postJson(`${panel.base}/api/mandaya/solicitudes/MND-1001/whatsapp/grupo`, {});
+    assert.strictEqual(reenvio.r.status, 200, reenvio.j.error);
+    assert.doesNotMatch(JSON.stringify(reenvio.j), /9205123456789012|tarjeta_cifrada/);
+    assert.match(evo.enviados.at(-1).text, /Tarjeta: 9205 1234 5678 9012/);
+  } finally {
+    panel.stop();
+    evo.close();
+    db.close();
+  }
+});
+
+test('si tarjeta_cifrada falta o está corrupta, aceptar no falla y el grupo recibe ult4', async () => {
+  const db = await postgrestFalso();
+  db.db.solicitudes[0].tarjeta_cifrada = '{corrupto';
+  const evo = await evolutionFalso();
+  const panel = await arrancarPanel({
+    SUPABASE_URL: db.url,
+    SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_mandaya_prueba',
+    EVOLUTION_URL: evo.url,
+  });
+  try {
+    await postJson(`${panel.base}/api/mandaya/whatsapp/grupo`, { grupoOperacional: GRUPO });
+    const aceptar = await postJson(`${panel.base}/api/mandaya/solicitudes/MND-1001/estado`, { estado: 'en_proceso_transferencia' });
+    assert.strictEqual(aceptar.r.status, 200, aceptar.j.error);
+    assert.strictEqual(aceptar.j.solicitud.estado, 'en_proceso_transferencia');
+    assert.strictEqual(aceptar.j.notificaciones.grupoOperacional.enviado, true);
+    assert.match(aceptar.j.notificaciones.grupoOperacional.aviso, /enmascarada|descifrar|cifrada/);
+    assert.match(evo.enviados[0].text, /•••• 4242/);
+    assert.doesNotMatch(JSON.stringify(aceptar.j), /tarjeta_cifrada|9205123456789012/);
   } finally {
     panel.stop();
     evo.close();
